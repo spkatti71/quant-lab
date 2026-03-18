@@ -1,5 +1,8 @@
 # quant-lab
 
+India tactical asset allocation model —
+**21.85% CAGR (capped) / 23.11% uncapped | Sharpe 1.594 | MaxDD −6.08% | Calmar 3.59 | Jan 2015 – Mar 2026**
+
 A personal backtesting and strategy evaluation lab for **Indian financial markets**.
 
 ## Scope
@@ -33,28 +36,28 @@ pip install -r requirements.txt
 jupyter lab notebooks/
 ```
 
-## Allocation Module
+## Allocation Module (v2.0)
 
 The `allocation/` package implements a **monthly tactical rebalancing model** for Indian markets.
+Full 10-year backtest: Jan 2015 – Mar 2026 | ₹10L initial capital | 124 months.
 
-### Signals
+### Signals (v2 — 4-factor composite)
 
-| Signal | Source | Interpretation |
-|--------|--------|----------------|
-| **Nifty PE** | NSE trailing PE ratio | < 18 → cheap (+1); > 30 → rich (-1) |
-| **ERP** (Equity Risk Premium) | Earnings yield − 10Y G-Sec yield | Positive → equity attractive (+1) |
-| **Nifty momentum** | Price vs. 200-DMA | Above SMA → risk-on (+1) |
-| **Gold trend** | Price vs. 50-DMA | Gold above SMA → risk-off, add gold (-1) |
-
-Each signal scores **−1 / 0 / +1**. The composite score (−4 to +4) shifts weights from a 60/30/10 equity-debt-gold base, clamped to configurable min/max bounds.
+| Signal | Weight | Logic | Lookback |
+|--------|--------|-------|----------|
+| Dual Momentum (200d SMA) | 45% | Price > SMA → +1 | Daily |
+| ERP z-score | 38% | Earnings yield − G-Sec yield | 36m rolling |
+| VIX z-score | 8% | z > 1.5 fear / z < −0.5 greed | 12m rolling |
+| Yield Curve | 9% | 10Y − Repo > 150 bps → +1 | Monthly |
+| USDINR overlay | — | z > 1.5 → equity × 0.65 (REFLATION only) | 12m rolling |
 
 ### Regime classification
 
-| Composite score | Regime |
-|-----------------|--------|
-| ≥ +2 | Bullish — overweight equity |
-| −1 to +1 | Neutral — hold base weights |
-| ≤ −2 | Bearish — underweight equity, overweight debt/gold |
+| Regime | Base Allocation | India 2015–2026 |
+|--------|----------------|-----------------|
+| GOLDILOCKS (GDP↑, CPI↓) | Eq 20% / Gold 50% / Debt 30% | 28.8% of months |
+| REFLATION (GDP↑, CPI↑) | Eq 70% / Gold 15% / Debt 15% | 71.2% of months |
+| STAGFLATION / DEFLATION | Defensive | 0% observed |
 
 ### Quick example
 

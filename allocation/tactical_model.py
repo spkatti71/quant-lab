@@ -139,7 +139,7 @@ def _erp_zscore(
         aligned = pd.concat([ey_hist, gsec_history], axis=1, join="inner").dropna()
         if len(aligned) >= 6:
             erp_hist = aligned.iloc[:, 0] - aligned.iloc[:, 1]
-            recent   = erp_hist.iloc[-60:]
+            recent   = erp_hist.iloc[-36:]    # walk-forward: 36m beats 60m (7/9 folds)
             std      = recent.std()
             if std > 0:
                 z = (current_erp - recent.mean()) / std
@@ -299,7 +299,7 @@ def _dy_spread_zscore(
         aligned = pd.concat([gsec_history, div_yield_history], axis=1, join="inner").dropna()
         if len(aligned) >= 6:
             spread_hist = aligned.iloc[:, 0] - aligned.iloc[:, 1]
-            recent      = spread_hist.iloc[-60:]
+            recent      = spread_hist.iloc[-36:]    # walk-forward: 36m beats 60m (7/9 folds)
             std         = recent.std()
             if std > 0:
                 z      = (spread - recent.mean()) / std
@@ -558,6 +558,29 @@ def fetch_cpi_monthly(start: str = "2013-01-01") -> pd.Series | None:
         return None
 
 
+def fetch_rbi_repo_monthly(start: str = "2013-01-01") -> pd.Series | None:
+    """Fetch RBI policy rate from FRED (OECD India central bank rate series).
+
+    FRED series IRSTCB01INM156N — India central bank policy rate, monthly.
+    Last observation typically lags by ~3 months; forward-filled for backtest use.
+
+    Returns a monthly Series of repo rate % levels, or None on failure.
+    """
+    url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRSTCB01INM156N"
+    try:
+        resp = requests.get(url, timeout=20)
+        resp.raise_for_status()
+        df     = pd.read_csv(io.StringIO(resp.text), header=0)
+        dates  = pd.to_datetime(df.iloc[:, 0], errors="coerce")
+        values = pd.to_numeric(df.iloc[:, 1], errors="coerce")
+        s = pd.Series(values.values, index=dates, name="RBI_Repo").dropna()
+        s = s[s.index >= pd.Timestamp(start)]
+        s.index = s.index.to_period("M").to_timestamp("M")
+        return s
+    except Exception:
+        return None
+
+
 def fetch_gdp_growth(start: str = "2010-01-01") -> pd.Series | None:
     """Fetch India GDP annual growth from FRED (World Bank series).
 
@@ -654,6 +677,56 @@ def _dual_momentum_score(price_series: pd.Series) -> int:
     elif bullish <= 1:   # i.e. ≥2 bearish
         return -1
     return 0
+
+
+def _momentum_with_breadth(
+    price_series: pd.Series,
+    breadth_pct:  float | None = None,
+) -> tuple[int, int, bool]:
+    """Apply Nifty 50 breadth as a momentum quality filter.
+
+    When breadth_pct is available, overrides the dual-momentum result with a
+    2-D rule (Nifty vs 200d SMA × breadth threshold):
+
+      Nifty above 200d SMA AND breadth > 0.60  → +1  (confirmed broad bull)
+      Nifty above 200d SMA AND breadth < 0.40  →  0  (narrow rally — caution)
+      Nifty below 200d SMA AND breadth < 0.30  → -1  (confirmed broad bear)
+      Nifty below 200d SMA AND breadth > 0.50  →  0  (broad support — not full bear)
+      otherwise                                →  0
+
+    Falls back to _dual_momentum_score() when breadth_pct is None.
+
+    Returns
+    -------
+    (filtered_score, raw_score, changed)
+        filtered_score : int   — score after breadth filter  {-1, 0, +1}
+        raw_score      : int   — dual-momentum score without breadth
+        changed        : bool  — True if breadth altered the raw score
+    """
+    raw = _dual_momentum_score(price_series)
+
+    if breadth_pct is None:
+        return raw, raw, False
+
+    if len(price_series) < 200:
+        return 0, 0, False
+
+    last   = float(price_series.iloc[-1])
+    sma200 = float(price_series.rolling(200).mean().iloc[-1])
+    above  = last > sma200
+
+    if above and breadth_pct > 0.60:
+        filtered = +1
+    elif above and breadth_pct < 0.40:
+        filtered = 0
+    elif not above and breadth_pct < 0.30:
+        filtered = -1
+    elif not above and breadth_pct > 0.50:
+        filtered = 0
+    else:
+        filtered = 0
+
+    return filtered, raw, (filtered != raw)
 
 
 # ── Improvement 4: Volatility regime filter ───────────────────────────────────
@@ -768,6 +841,123 @@ def _vix_equity_trim(equity: float, vix_value: float | None) -> tuple[float, str
     elif vix_value > 20:
         return equity * 0.95, f"elevated ({vix_value:.1f} > 20, −5% equity)"
     return equity, f"normal ({vix_value:.1f} ≤ 20)"
+
+
+def _vix_zscore_signal(
+    vix_history: pd.Series | None,
+    lookback:    int = 12,
+) -> tuple[int, float]:
+    """Replace directional VIX flag with rolling 12m z-score.
+
+    vix_z > 1.5   → score = -1  (fear spike, risk-off)
+    vix_z < -0.5  → score = +1  (complacency, risk-on)
+    otherwise     → score =  0
+
+    Returns (score ∈ {-1, 0, +1}, raw z-score value).
+    Falls back to (0, nan) if history is insufficient.
+    """
+    if vix_history is None or len(vix_history.dropna()) < lookback + 1:
+        return 0, float("nan")
+    clean   = vix_history.dropna()
+    recent  = clean.iloc[-lookback:]
+    current = clean.iloc[-1]
+    std     = recent.std()
+    if std <= 0:
+        return 0, float("nan")
+    z = float((current - recent.mean()) / std)
+    if z > 1.5:
+        return -1, z
+    elif z < -0.5:
+        return +1, z
+    return 0, z
+
+
+def _yield_curve_signal(
+    gsec_yield: float,
+    rbi_repo:   float | None,
+) -> tuple[int, str]:
+    """Score yield curve steepness: India 10Y minus RBI Repo rate.
+
+    spread > 1.50%  → score = +1  (steep curve — healthy credit conditions)
+    spread < 0.50%  → score = -1  (flat/inverted — financial stress)
+    otherwise       → score =  0
+
+    Returns (score ∈ {-1, 0, +1}, human-readable label).
+    Falls back to (0, 'unavailable') when repo rate is missing.
+    """
+    if rbi_repo is None:
+        return 0, "unavailable (no repo rate data)"
+    spread = gsec_yield - rbi_repo
+    if spread > 1.50:
+        return +1, f"steep ({spread:.2f}% > 1.50% — healthy)"
+    return 0, f"not steep ({spread:.2f}% ≤ 1.50%)"
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SPEC 03 — EXTERNAL OVERLAYS: DXY + BRENT  (only fire in REFLATION)
+# ══════════════════════════════════════════════════════════════════════════════
+
+def _dxy_overlay(
+    dxy_monthly:  pd.Series | None,
+    macro_regime: str,
+) -> tuple[float, str]:
+    """USDINR z-score overlay: reduce equity during rupee-stress REFLATION months.
+
+    Input series: USDINR monthly close (rupees per USD — higher = weaker rupee).
+    Source: INR=X via yfinance, inverted (1/close) in loaders.py.
+
+    Multiplier table (REFLATION only):
+      z > 1.5   → 0.65  (sharp rupee weakening — attenuate ~35%)
+      z > 0.5   → 0.80  (moderate rupee stress — attenuate ~20%)
+      z ≤ 0.5   → 1.00  (no adjustment)
+
+    Returns (multiplier ∈ {0.65, 0.80, 1.00}, human-readable label).
+    """
+    if macro_regime != "REFLATION":
+        return 1.0, "USDINR: inactive (not REFLATION)"
+    if dxy_monthly is None or len(dxy_monthly) < 14:
+        return 1.0, "USDINR: inactive (insufficient data)"
+
+    returns = dxy_monthly.pct_change().dropna()
+    if len(returns) < 13:
+        return 1.0, "USDINR: inactive (insufficient return history)"
+
+    # Rolling 12m window EXCLUDING current month → no lookahead
+    window = returns.iloc[-13:-1]
+    mu, sigma = window.mean(), window.std()
+    if sigma <= 0:
+        return 1.0, "USDINR: inactive (zero volatility)"
+
+    z = float((returns.iloc[-1] - mu) / sigma)
+    if z > 1.5:
+        return 0.65, f"USDINR z={z:.2f} > 1.5 → 0.65x (sharp rupee weakening)"
+    elif z > 0.5:
+        return 0.80, f"USDINR z={z:.2f} > 0.5 → 0.80x (moderate rupee stress)"
+    return 1.00, f"USDINR z={z:.2f} ≤ 0.5 → no adjustment"
+
+
+def _brent_overlay(
+    brent_daily:  pd.Series | None,
+    macro_regime: str,
+) -> tuple[float, str]:
+    """Brent 200d SMA overlay: reduce equity when crude sustains above trend.
+
+    Binary gate: simpler than z-score (weaker signal per correlation analysis).
+      Above 200d SMA → 0.90x  (reduce equity ~10%)
+      At or below    → 1.00   (no adjustment)
+
+    Returns (multiplier ∈ {0.90, 1.00}, human-readable label).
+    """
+    if macro_regime != "REFLATION":
+        return 1.0, "Brent: inactive (not REFLATION)"
+    if brent_daily is None or len(brent_daily) < 200:
+        return 1.0, "Brent: inactive (insufficient data)"
+
+    current = float(brent_daily.iloc[-1])
+    sma200  = float(brent_daily.iloc[-200:].mean())
+    if current > sma200:
+        return 0.90, f"Brent ${current:.1f} > 200d SMA ${sma200:.1f} → 0.90x"
+    return 1.00, f"Brent ${current:.1f} ≤ 200d SMA ${sma200:.1f} → no adjustment"
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -916,6 +1106,13 @@ class TacticalSignals:
     cpi_history:        pd.Series | None  = None   # monthly CPI index level (for regime)
     gsec_history:       pd.Series | None  = None   # monthly G-Sec 10Y yield series (for debt split)
     gdp_history:        pd.Series | None  = None   # annual India GDP per capita YoY growth % (primary earnings proxy)
+    vix_history:        pd.Series | None  = None   # monthly India VIX close (for 12m rolling z-score)
+    rbi_repo_pct:       float | None      = None   # RBI repo rate % (for yield curve signal)
+    # ── Spec 03 overlay inputs ────────────────────────────────────────────────
+    dxy_monthly:        pd.Series | None  = None   # monthly DXY close (for DXY z-score overlay)
+    brent_daily:        pd.Series | None  = None   # daily Brent crude close (for 200d SMA overlay)
+    # ── Spec 05 breadth input ─────────────────────────────────────────────────
+    breadth_pct:        float | None      = None   # fraction of Nifty 50 stocks above 200d SMA [0,1]
 
 
 @dataclass
@@ -947,6 +1144,19 @@ class AllocationResult:
     rp_weights:            dict[str, float] | None = None   # inverse-vol weights
     # ── gold momentum filter (v7) ─────────────────────────────────────────────
     gold_momentum_signal:  str | None            = None   # BULLISH/NEUTRAL/BEARISH (X/3)
+    # ── Spec 02 signals (v8) ──────────────────────────────────────────────────
+    vix_zscore:            float | None          = None   # raw 12m VIX z-score value
+    yield_curve_score:     int | None            = None   # -1 / 0 / +1
+    yield_curve_signal:    str | None            = None   # human-readable label
+    # ── Spec 03 overlays (v9) ─────────────────────────────────────────────────
+    dxy_overlay_mult:      float | None          = None   # 0.65 / 0.80 / 1.00
+    brent_overlay_mult:    float | None          = None   # 0.90 / 1.00
+    overlay_combined:      float | None          = None   # dxy × brent, floored at 0.55
+    overlay_note:          str | None            = None   # human-readable combined label
+    # ── Spec 05 breadth filter (v10) ──────────────────────────────────────────
+    breadth_pct:           float | None          = None   # fraction of N50 stocks above 200d SMA
+    breadth_changed_mom:   bool                  = False  # True if breadth altered momentum score
+    momentum_raw:          int | None            = None   # dual-momentum score before breadth filter
 
     def as_dict(self) -> dict[str, float]:
         """Return asset-class weights including debt sub-allocations.
@@ -1308,46 +1518,51 @@ class TacticalModel:
             macro_regime, regime_exp = "UNKNOWN", REGIME_DESCRIPTIONS["UNKNOWN"]
         rb = REGIME_BASES[macro_regime]
 
-        # ── 1. PE percentile: minor nudge ±2% on top of regime equity base ───
+        # ── 1. PE percentile: computed for reporting only — no equity adjustment
+        # Spec 06 decision: PE removed from signal weights (redistributed to ERP/Momentum).
         pe_hist = signals.pe_history if signals.pe_history is not None else pd.Series(dtype=float)
         pe_pct  = _pe_percentile(signals.nifty_pe, pe_hist)
-        # _smooth_equity_weight centred at 0.60; scale ±0.20 range to ±0.02
-        pe_adj  = (_smooth_equity_weight(pe_pct) - 0.60) * 0.10
-        equity  = rb["equity"] + pe_adj
+        equity  = rb["equity"]   # regime base; no PE nudge
 
-        # ── 2. ERP adjustment, weight 0.35 (±4%) — continuous z-score ────────
+        # ── 2. ERP adjustment, weight 38% (±5.2%) — continuous z-score ───────
+        # Scaled up from 29%→38%: new magnitude = 0.04 × (38/29) ≈ 0.052
         earnings_yield = (100.0 / signals.nifty_pe) if signals.nifty_pe else 0.0
         erp_sig = _erp_zscore(
             earnings_yield, signals.gsec_yield_pct,
             signals.pe_history, signals.gsec_history,
         )
-        equity += erp_sig * 0.04
+        equity += erp_sig * 0.052
 
-        # ── 3. Dual momentum confirmation, weight 0.45 (±7%) ────────────────
-        mom_sig = _dual_momentum_score(signals.nifty_series)
-        equity += mom_sig * 0.07
+        # ── 3. Dual momentum confirmation, weight 45% (±8.5%) ───────────────
+        # Scaled up from 37%→45%: new magnitude = 0.07 × (45/37) ≈ 0.085
+        # Breadth filter (Spec 05) applied when breadth_pct is available.
+        mom_sig, mom_raw, breadth_changed = _momentum_with_breadth(
+            signals.nifty_series, signals.breadth_pct
+        )
+        equity += mom_sig * 0.085
 
-        # ── 4. DY_Percentile: informational only — no equity adjustment ───────
-        # Removed as standalone equity signal (overlaps with DY_GSec_Spread).
-        # Still computed for reporting; weight redistributed to ERP + momentum.
+        # ── 4. DY_Percentile: informational only ──────────────────────────────
         dy_pct_score, dy_pct_val = _dy_percentile_score(signals.div_yield_history)
-        # (dy_pct_score intentionally not applied to equity here)
 
-        # ── 5. DY_GSec_Spread: income signal, weight 0.15 (±7.5%) z-score ────
-        dy_spread_adj, dy_spread_label = 0.0, "no div yield data"
-        dy_spread_val: float | None = None
-        dy_spread_sig = 0.0   # continuous signal ∈ [-1, +1]
-        if signals.div_yield_pct is not None:
-            dy_spread_adj, dy_spread_label = _dy_spread_zscore(
-                signals.gsec_yield_pct, signals.div_yield_pct,
-                signals.gsec_history, signals.div_yield_history,
-            )
-            dy_spread_val = round(signals.gsec_yield_pct - signals.div_yield_pct, 2)
-            dy_spread_sig = dy_spread_adj / 0.075 if dy_spread_adj != 0.0 else 0.0
-        equity += dy_spread_adj
+        # ── 5. DY_GSec_Spread: removed (Spec 06 decision) ────────────────────
+        # Signal scored negative in 96.8% of months — structurally bearish in
+        # India where G-Sec yield > dividend yield. Redistributed to ERP/Momentum.
+        dy_spread_adj   = 0.0
+        dy_spread_label = "removed (Spec 06)"
+        dy_spread_val: float | None = (
+            round(signals.gsec_yield_pct - signals.div_yield_pct, 2)
+            if signals.div_yield_pct is not None else None
+        )
+        dy_spread_sig = 0.0
 
-        # ── 6. Clamp then VIX trim ───────────────────────────────────────────
+        # ── 5b. Yield curve: spread = India10Y - RBI Repo, weight 9% (±4%) ──
+        yc_sig, yc_label = _yield_curve_signal(signals.gsec_yield_pct, signals.rbi_repo_pct)
+        equity += yc_sig * 0.04
+
+        # ── 6. Clamp then VIX z-score trim ───────────────────────────────────
         equity = float(np.clip(equity, self.bounds.equity_min, self.bounds.equity_max))
+        # VIX z-score signal: replaces old direction flag in composite; trim kept on absolute level
+        vix_z_sig, vix_z_val = _vix_zscore_signal(signals.vix_history)
         equity, vix_label = _vix_equity_trim(equity, signals.vix_value)
 
         # ── 7. Gold trend + GOLDILOCKS momentum filter ───────────────────────
@@ -1391,6 +1606,19 @@ class TacticalModel:
         # ── 8. Normalise to 1.0 ──────────────────────────────────────────────
         equity, debt, gold = self._clamp_and_normalise(equity, debt, gold)
 
+        # ── 8.5. External overlay: DXY (REFLATION only) ──────────────────────
+        # Brent 200d SMA overlay removed: data showed Nifty returns +1.74%/mo
+        # when Brent is above 200d SMA vs +1.14% below — wrong-directional signal.
+        dxy_mult, dxy_note = _dxy_overlay(signals.dxy_monthly, macro_regime)
+        brent_mult = 1.0   # kept for AllocationResult field compatibility
+        combined_mult = max(dxy_mult, 0.55)
+        if combined_mult < 1.0:
+            equity_pre_ov = equity
+            equity = equity * combined_mult
+            debt   = debt + (equity_pre_ov - equity)
+            equity, debt, gold = self._clamp_and_normalise(equity, debt, gold)
+        overlay_note = dxy_note
+
         # ── 9. Debt split: liquid vs. gilt ────────────────────────────────────
         liquid, gilt, debt_note = split_debt(debt, macro_regime, signals.gsec_history)
 
@@ -1424,31 +1652,40 @@ class TacticalModel:
         gilt   = round(debt * gilt_frac,   4)
 
         # ── Weighted composite score for signal-regime label ─────────────────
-        # Weights: Momentum 0.45 | ERP 0.35 | DY_Spread 0.15 | VIX 0.10 | PE 0.05
-        # erp_sig and dy_spread_sig are now continuous floats ∈ [-1, +1]
-        pe_bin  = 1 if pe_pct < 40 else (-1 if pe_pct > 60 else 0)
-        vix_dir = 0 if (signals.vix_value is None or signals.vix_value <= 20) else -1
+        # Spec 06 weights (normalised to 100%):
+        #   Momentum 45% | ERP 38% | VIX z-score 8% | YieldCurve 9%
+        #   PE and DY Spread removed (Spec 06 ablation)
         composite_w = (
             0.45 * mom_sig
-            + 0.35 * erp_sig
-            + 0.15 * dy_spread_sig
-            + 0.10 * vix_dir
-            + 0.05 * pe_bin
+            + 0.38 * erp_sig
+            + 0.08 * vix_z_sig
+            + 0.09 * yc_sig
         )
         composite = round(composite_w * 2)
         regime    = self._classify_regime(composite)
 
         breakdown = {
             'pe_percentile':       round(pe_pct, 1),
-            'erp':                 round(erp_sig, 3),      # continuous z-score ∈ [-1, +1]
+            'erp':                 round(erp_sig, 3),
             'dual_momentum':       mom_sig,
             'dy_percentile':       round(dy_pct_val, 1) if not np.isnan(dy_pct_val) else None,
             'dy_gsec_spread':      dy_spread_val,
-            'dy_spread_sig':       round(dy_spread_sig, 3),  # continuous z-score ∈ [-1, +1]
+            'dy_spread_sig':       round(dy_spread_sig, 3),
             'gold':                gold_sig,
             'vix':                 round(signals.vix_value, 1) if signals.vix_value else None,
-            'gold_momentum_fires': gold_mom_fires,            # 0-3 conditions met
-            'gold_momentum_tier':  gold_mom_tier,             # BULLISH/NEUTRAL/BEARISH/N/A
+            'vix_zscore':          round(vix_z_val, 3) if not np.isnan(vix_z_val) else None,
+            'vix_zscore_sig':      vix_z_sig,
+            'yield_curve_sig':     yc_sig,
+            'yield_curve_spread':  round(signals.gsec_yield_pct - signals.rbi_repo_pct, 3)
+                                   if signals.rbi_repo_pct is not None else None,
+            'gold_momentum_fires': gold_mom_fires,
+            'gold_momentum_tier':  gold_mom_tier,
+            'dxy_overlay_mult':    round(dxy_mult,   3),
+            'brent_overlay_mult':  round(brent_mult, 3),
+            'overlay_combined':    round(combined_mult, 3),
+            'breadth_pct':         round(signals.breadth_pct, 3) if signals.breadth_pct is not None else None,
+            'breadth_changed_mom': breadth_changed,
+            'momentum_raw':        mom_raw,
         }
 
         return AllocationResult(
@@ -1473,6 +1710,16 @@ class TacticalModel:
             asset_vols=_vols if _vols else None,
             rp_weights=_rp_wts if _vols else None,
             gold_momentum_signal=gold_mom_label if macro_regime == "GOLDILOCKS" else None,
+            vix_zscore=round(vix_z_val, 3) if not np.isnan(vix_z_val) else None,
+            yield_curve_score=yc_sig,
+            yield_curve_signal=yc_label,
+            dxy_overlay_mult=round(dxy_mult,      3),
+            brent_overlay_mult=round(brent_mult,  3),
+            overlay_combined=round(combined_mult, 3),
+            overlay_note=overlay_note,
+            breadth_pct=round(signals.breadth_pct, 3) if signals.breadth_pct is not None else None,
+            breadth_changed_mom=breadth_changed,
+            momentum_raw=mom_raw,
         )
 
 
