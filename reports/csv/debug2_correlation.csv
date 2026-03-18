@@ -1,0 +1,13 @@
+Signal,Horizon,Raw_r,Binary_r,Loss,Flag
+ERP,1m fwd,0.144,0.059,0.085,
+ERP,3m fwd,0.226,0.129,0.097,
+Momentum,1m fwd,-0.118,0.053,-0.171,⚠ threshold destroys signal
+Momentum,3m fwd,-0.204,-0.15,-0.054,
+DY_Spread,1m fwd,-0.153,0.027,-0.18,⚠ threshold destroys signal
+DY_Spread,3m fwd,-0.266,0.041,-0.308,⚠ threshold destroys signal
+VIX,1m fwd,-0.258,-0.136,-0.123,⚠ threshold destroys signal
+VIX,3m fwd,-0.299,-0.198,-0.101,⚠ threshold destroys signal
+PE_pct,1m fwd,-0.022,0.029,-0.051,
+PE_pct,3m fwd,-0.088,0.095,-0.183,⚠ threshold destroys signal
+DY_Pct,1m fwd,0.165,0.164,0.0,
+DY_Pct,3m fwd,0.236,0.236,-0.0,
